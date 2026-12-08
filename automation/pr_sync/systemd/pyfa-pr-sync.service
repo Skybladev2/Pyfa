@@ -1,9 +1,10 @@
 [Unit]
-Description=Dispatch the Pyfa PR branch update if its last run is older than 24 hours
+Description=Run the Pyfa PR branch sync graph locally when its last local run is older than 24 hours
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=oneshot
 WorkingDirectory=/mnt/d/Projects/Python/Pyfa
-ExecStart=/usr/bin/python3 /mnt/d/Projects/Python/Pyfa/automation/pr_sync/trigger_if_stale.py
+Environment=GIT_TERMINAL_PROMPT=0
+ExecStart=/home/skyblade/.venvs/pyfa-pr-sync/bin/python /mnt/d/Projects/Python/Pyfa/automation/pr_sync/trigger_if_stale.py

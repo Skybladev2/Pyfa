@@ -1,8 +1,8 @@
-"""Dispatch the PR branch sync workflow when its last run is older than a threshold.
+"""Run the PR branch sync graph locally when it has not run for 24 hours.
 
-Designed to be started by a systemd timer at boot and periodically while the host is
-online. The GitHub schedule already runs daily, so this is only a catch-up path for
-hosts whose online window is short.
+Intended to be started by a systemd timer at boot and periodically while the host is
+online. The branches come from the open pull requests on pyfa-org/Pyfa; the graph runs
+on this machine and pushes the merge commits itself.
 """
 
 from __future__ import annotations
@@ -13,12 +13,10 @@ import json
 import os
 import subprocess
 import sys
-import urllib.error
-import urllib.request
+from pathlib import Path
 
-DEFAULT_REPO = "Skybladev2/Pyfa"
-DEFAULT_WORKFLOW = "update-pr-branch.yml"
-DEFAULT_REF = "master"
+DEFAULT_REPO = "pyfa-org/Pyfa"
+DEFAULT_BASE_URL = "https://github.com/pyfa-org/Pyfa.git"
 DEFAULT_MAX_AGE_HOURS = 24.0
 API = "https://api.github.com"
 
@@ -41,72 +39,142 @@ def _token(repo_dir: str) -> str:
     raise SystemExit("no GitHub token found in GH_TOKEN, GITHUB_TOKEN, or git credential helper")
 
 
-def _request(method: str, url: str, token: str, body: dict | None = None) -> tuple[int, bytes]:
-    data = json.dumps(body).encode() if body is not None else None
-    request = urllib.request.Request(url, data=data, method=method)
-    request.add_header("Authorization", f"Bearer {token}")
-    request.add_header("Accept", "application/vnd.github+json")
-    if data is not None:
-        request.add_header("Content-Type", "application/json")
+def _api_get(url: str, token: str) -> tuple[int, bytes]:
+    # curl handles the proxy setup on this host; urllib read() can end short mid-body.
+    result = subprocess.run(
+        (
+            "curl", "--silent", "--show-error",
+            "--header", f"Authorization: Bearer {token}",
+            "--header", "Accept: application/vnd.github+json",
+            "--write-out", "\n%{http_code}",
+            url,
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    body, _, code = result.stdout.rpartition("\n")
+    if result.returncode != 0:
+        return 0, (result.stderr or result.stdout).encode()
+    return int(code or 0), body.encode()
+
+
+def discover_open_pr_branches(repo: str, token: str, owner: str) -> list[str]:
+    branches: list[str] = []
+    page = 1
+    while True:
+        url = f"{API}/repos/{repo}/pulls?state=open&per_page=100&page={page}"
+        status, payload = _api_get(url, token)
+        if status != 200:
+            raise SystemExit(f"listing open PRs failed with HTTP {status}: {payload[:300]!r}")
+        pulls = json.loads(payload)
+        for pull in pulls:
+            head_repo = (pull.get("head") or {}).get("repo") or {}
+            head_owner = (head_repo.get("owner") or {}).get("login")
+            if pull.get("user", {}).get("login") == owner and head_owner == owner:
+                branches.append(pull["head"]["ref"])
+        if len(pulls) < 100:
+            return branches
+        page += 1
+
+
+def _state_path() -> Path:
+    base = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+    return base / "pyfa-pr-sync" / "last-success.json"
+
+
+def _last_success(path: Path) -> dt.datetime | None:
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return response.status, response.read()
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read()
-
-
-def _parse_time(value: str) -> dt.datetime:
-    return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        data = json.loads(path.read_text())
+        return dt.datetime.fromisoformat(data["finished_at"])
+    except (FileNotFoundError, KeyError, ValueError):
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=os.environ.get("PR_SYNC_TRIGGER_REPO", DEFAULT_REPO))
-    parser.add_argument("--workflow", default=DEFAULT_WORKFLOW)
-    parser.add_argument("--ref", default=DEFAULT_REF)
+    parser.add_argument("--owner", default=os.environ.get("PR_SYNC_TRIGGER_OWNER", "Skybladev2"))
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--max-age-hours", type=float, default=DEFAULT_MAX_AGE_HOURS)
-    parser.add_argument("--repo-dir", default=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    parser.add_argument("--force", action="store_true", help="dispatch even if the last run is recent")
-    parser.add_argument("--dry-run", action="store_true", help="report the decision without dispatching")
+    parser.add_argument("--repo-dir", default=str(Path(__file__).resolve().parents[2]))
+    parser.add_argument(
+        "--work-dir",
+        default=str(Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "pyfa-pr-sync" / "repo"),
+        help="clean worktree used for merges, so local edits are never touched",
+    )
+    parser.add_argument("--branch", action="append", default=[], help="limit to one or more branches")
+    parser.add_argument("--force", action="store_true", help="sync even if the last success is recent")
+    parser.add_argument("--dry-run", action="store_true", help="show the decision without merging or pushing")
     args = parser.parse_args(argv)
 
-    token = _token(args.repo_dir)
-    runs_url = f"{API}/repos/{args.repo}/actions/workflows/{args.workflow}/runs?per_page=1"
-    status, payload = _request("GET", runs_url, token)
-    if status != 200:
-        print(f"error: listing runs failed with HTTP {status}: {payload[:300]!r}", file=sys.stderr)
-        return 1
-
-    runs = json.loads(payload).get("workflow_runs", [])
-    if not runs:
-        print("no previous runs found; dispatching")
-        stale = True
+    state_path = _state_path()
+    last = _last_success(state_path)
+    now = dt.datetime.now(dt.timezone.utc)
+    if last is not None:
+        age = now - last
+        print(f"last local success {last.isoformat()} ({age.total_seconds() / 3600:.1f}h ago)")
+        if age < dt.timedelta(hours=args.max_age_hours) and not args.force:
+            print(f"last local run is younger than {args.max_age_hours:g}h; nothing to do")
+            return 0
     else:
-        last = runs[0]
-        created = _parse_time(last["created_at"])
-        age = dt.datetime.now(dt.timezone.utc) - created
-        print(
-            f"last run {last['id']} created {last['created_at']} "
-            f"({age.total_seconds() / 3600:.1f}h ago, status={last['status']}, conclusion={last['conclusion']})"
+        print("no previous local run recorded")
+
+    token = _token(args.repo_dir)
+    branches = args.branch or discover_open_pr_branches(args.repo, token, args.owner)
+    if not branches:
+        print("no open PR branches found; nothing to do")
+        return 0
+    print("branches:", ", ".join(branches))
+
+    repo_root = str(Path(args.repo_dir).resolve())
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from automation.pr_sync.graph import graph
+
+    work_dir = Path(args.work_dir)
+    if not (work_dir / ".git").exists():
+        work_dir.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(("git", "-C", repo_root, "worktree", "prune"), check=False)
+        subprocess.run(
+            ("git", "-C", repo_root, "worktree", "add", "--detach", str(work_dir), "origin/master"),
+            check=True,
         )
-        stale = age >= dt.timedelta(hours=args.max_age_hours) and last["status"] == "completed"
-        if last["status"] != "completed":
-            print("a run is already in progress; not dispatching")
 
-    if not stale and not args.force:
-        print(f"last run is younger than {args.max_age_hours:g}h; nothing to do")
-        return 0
+    failed: list[str] = []
+    for branch in branches:
+        print(f"=== {branch} ===")
+        result = graph.invoke(
+            {
+                "repo_dir": str(work_dir),
+                "branch": branch,
+                "remote": "origin",
+                "base_url": args.base_url,
+                "base_remote": "upstream",
+                "base_branch": "master",
+                "dry_run": args.dry_run,
+            }
+        )
+        print(result.get("message", "no message"))
+        if result.get("error"):
+            failed.append(branch)
 
-    if args.dry_run:
-        print("dry run: would dispatch")
-        return 0
-
-    dispatch_url = f"{API}/repos/{args.repo}/actions/workflows/{args.workflow}/dispatches"
-    status, payload = _request("POST", dispatch_url, token, {"ref": args.ref})
-    if status not in (201, 204):
-        print(f"error: dispatch failed with HTTP {status}: {payload[:300]!r}", file=sys.stderr)
+    if failed:
+        print(f"failed branches: {', '.join(failed)}", file=sys.stderr)
         return 1
-    print(f"dispatched {args.workflow} on {args.ref}")
+
+    if not args.dry_run:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(
+            json.dumps(
+                {
+                    "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "branches": branches,
+                },
+                indent=2,
+            )
+        )
+    print("done")
     return 0
 
 
