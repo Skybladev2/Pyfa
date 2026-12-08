@@ -14,8 +14,9 @@ an LLM: LangGraph is used to express the check/merge/verify/push flow.
 4. Otherwise merge `upstream/master` into `<branch>` with a merge commit,
    verify the base is contained in the result, and push to the PR branch.
 5. If the merge conflicts, abort it and fail the run without pushing.
-6. Repeat for every branch named in the workflow's `branches` input; with an empty
-   input the workflow updates all three PR branches above.
+6. Repeat for every branch returned by `gh pr list --repo pyfa-org/Pyfa --author
+   Skybladev2 --state open`; the workflow's `branches` input can still narrow it to
+   an explicit space-separated list.
 
 ## Running locally
 

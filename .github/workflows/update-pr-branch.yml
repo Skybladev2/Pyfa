@@ -44,9 +44,33 @@ jobs:
       - name: Install LangGraph
         run: pip install -r automation/pr_sync/requirements.txt
 
+      - name: Discover open PR branches
+        id: prs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_BRANCHES: ${{ github.event.inputs.branches }}
+        run: |
+          set -euo pipefail
+          branches="${INPUT_BRANCHES:-}"
+          if [ -z "$branches" ]; then
+            # Every open PR opened from this fork against pyfa-org/Pyfa.
+            branches="$(gh pr list               --repo pyfa-org/Pyfa               --author Skybladev2               --state open               --limit 100               --json headRefName,headRepositoryOwner               --jq '.[] | select(.headRepositoryOwner.login == "Skybladev2") | .headRefName')"
+          fi
+          if [ -z "$branches" ]; then
+            echo "::error::no open PR branches found"
+            exit 1
+          fi
+          echo "Branches to update:"
+          echo "$branches" | sed 's/^/  /'
+          {
+            echo "branches<<PR_SYNC_EOF"
+            echo "$branches"
+            echo "PR_SYNC_EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Run the PR sync graph
         env:
-          BRANCHES: ${{ github.event.inputs.branches || 'focus-graph fix/damage-stats-target-projections feature/fit-stats-comparison' }}
+          BRANCHES: ${{ steps.prs.outputs.branches }}
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
           PR_SYNC_BASE_URL: https://github.com/pyfa-org/Pyfa.git
         run: |
