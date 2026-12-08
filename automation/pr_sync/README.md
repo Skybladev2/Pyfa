@@ -77,8 +77,11 @@ The graph is exposed as `pr_sync` by `langgraph.json`. Start the local agent ser
 and open the Studio URL it prints:
 
 ```bash
-cd automation/pr_sync
-~/.venvs/pyfa-pr-sync/bin/langgraph dev --no-browser --port 2024
+python3 -m venv ~/.venvs/pyfa-pr-sync
+~/.venvs/pyfa-pr-sync/bin/pip install "langgraph==1.0.4" "langgraph-cli[inmem]"
+cp automation/pr_sync/systemd/pyfa-langgraph-studio.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now pyfa-langgraph-studio.service
 # https://smith.langchain.com/studio/?baseUrl=http://127.0.0.1:2024
 ```
 
