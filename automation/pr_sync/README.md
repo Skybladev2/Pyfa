@@ -1,28 +1,32 @@
 # PR branch sync (LangGraph)
 
-Keeps the `focus-graph` branch of [PR #2741](https://github.com/pyfa-org/Pyfa/pull/2741)
+Keeps the open PR branches (`focus-graph` for [PR #2741](https://github.com/pyfa-org/Pyfa/pull/2741),
+`fix/damage-stats-target-projections` for [PR #2827](https://github.com/pyfa-org/Pyfa/pull/2827),
+and `feature/fit-stats-comparison` for [PR #2833](https://github.com/pyfa-org/Pyfa/pull/2833))
 up to date with `pyfa-org/Pyfa:master`. The graph is deterministic and does not call
 an LLM: LangGraph is used to express the check/merge/verify/push flow.
 
 ## How it decides
 
-1. Fetch `origin/focus-graph` and `upstream/master`.
-2. Count the commits in `upstream/master` that are not in `origin/focus-graph`.
+1. Fetch `origin/<branch>` and `upstream/master`.
+2. Count the commits in `upstream/master` that are not in `origin/<branch>`.
 3. If the count is zero, do nothing.
-4. Otherwise merge `upstream/master` into `focus-graph` with a merge commit,
+4. Otherwise merge `upstream/master` into `<branch>` with a merge commit,
    verify the base is contained in the result, and push to the PR branch.
 5. If the merge conflicts, abort it and fail the run without pushing.
+6. Repeat for every branch named in the workflow's `branches` input; with an empty
+   input the workflow updates all three PR branches above.
 
 ## Running locally
 
 ```bash
 python -m venv .venv-pr-sync
 .venv-pr-sync/bin/pip install -r automation/pr_sync/requirements.txt
-.venv-pr-sync/bin/python -m automation.pr_sync --dry-run
+.venv-pr-sync/bin/python -m automation.pr_sync --branch focus-graph --dry-run
 ```
 
 Remove `--dry-run` to merge and push. The checkout must be allowed to push to
-`origin/focus-graph`, and the working tree must be clean.
+`origin/<branch>`, and the working tree must be clean.
 
 ## Scheduled run
 

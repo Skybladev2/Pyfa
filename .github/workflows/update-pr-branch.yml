@@ -1,6 +1,6 @@
-# Keeps the PR branch current with its base branch. Runs the LangGraph workflow in
-# automation/pr_sync, which merges pyfa-org/master into the PR head only when the
-# head does not already contain the base.
+# Keeps the open PR branches current with their base branch. Runs the LangGraph
+# workflow in automation/pr_sync once per branch, merging pyfa-org/master into the
+# PR head only when the head does not already contain the base.
 name: Keep PR branch up to date
 
 on:
@@ -9,17 +9,17 @@ on:
     - cron: "0 5 * * *"
   workflow_dispatch:
     inputs:
-      branch:
-        description: PR branch to update
+      branches:
+        description: Space-separated PR branches (empty updates every open PR branch)
         required: false
-        default: focus-graph
+        default: ""
       dry_run:
         description: Report what would change without merging or pushing
         type: boolean
         default: false
 
 concurrency:
-  group: pr-branch-sync-${{ github.event.inputs.branch || 'focus-graph' }}
+  group: pr-branch-sync
   cancel-in-progress: false
 
 permissions:
@@ -27,7 +27,7 @@ permissions:
 
 jobs:
   update:
-    name: Update ${{ github.event.inputs.branch || 'focus-graph' }} from pyfa-org/master
+    name: Update PR branches from pyfa-org/master
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -46,12 +46,20 @@ jobs:
 
       - name: Run the PR sync graph
         env:
-          BRANCH: ${{ github.event.inputs.branch || 'focus-graph' }}
+          BRANCHES: ${{ github.event.inputs.branches || 'focus-graph fix/damage-stats-target-projections feature/fit-stats-comparison' }}
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
           PR_SYNC_BASE_URL: https://github.com/pyfa-org/Pyfa.git
         run: |
-          args=(--repo-dir . --branch "$BRANCH" --base-url "$PR_SYNC_BASE_URL")
-          if [ "$DRY_RUN" = "true" ]; then
-            args+=(--dry-run)
-          fi
-          python -m automation.pr_sync "${args[@]}"
+          failed=0
+          for branch in $BRANCHES; do
+            args=(--repo-dir . --branch "$branch" --base-url "$PR_SYNC_BASE_URL")
+            if [ "$DRY_RUN" = "true" ]; then
+              args+=(--dry-run)
+            fi
+            echo "::group::${branch}"
+            if ! python -m automation.pr_sync "${args[@]}"; then
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failed"

@@ -17,10 +17,12 @@ concurrency:
 env:
   UPSTREAM_REPO: pyfa-org/Pyfa
   UPSTREAM_BRANCH: master
-  # Fork branches to rebase into each new integration branch (after upstream sync)
-  FIX_BRANCH_1: fix-projected-on-tab-switch
-  FIX_BRANCH_2: focus-graph
-  FIX_BRANCH_3: fix/damage-stats-target-projections
+  # Fork branches to merge into each new integration branch (after upstream sync)
+  FIX_BRANCHES: |
+    fix-projected-on-tab-switch
+    focus-graph
+    fix/damage-stats-target-projections
+    feature/fit-stats-comparison
   INTEGRATION_PREFIX: upstream-integration
   RELEASE_TAG: patched-pyfa
 
@@ -78,7 +80,8 @@ jobs:
                 needs_build=1
               fi
             done
-            for branch in "${FIX_BRANCH_1}" "${FIX_BRANCH_2}" "${FIX_BRANCH_3}"; do
+            while IFS= read -r branch; do
+              [ -n "${branch}" ] || continue
               # patch-id comparison, so commits already present in a rebased form inside
               # the published branch do not count as missing
               missing="$(git cherry "${published_tip}" "origin/${branch}" | grep -c '^+' || true)"
@@ -86,7 +89,7 @@ jobs:
                 echo "origin/${branch} has ${missing} commit(s) missing from ${published_tip}."
                 needs_build=1
               fi
-            done
+            done <<< "${FIX_BRANCHES}"
           fi
 
           if [ "${needs_build}" -eq 0 ]; then
@@ -116,7 +119,8 @@ jobs:
 
           git checkout -b "${integration_branch}" "${UPSTREAM_BRANCH}"
 
-          for branch in "${FIX_BRANCH_1}" "${FIX_BRANCH_2}" "${FIX_BRANCH_3}"; do
+          while IFS= read -r branch; do
+            [ -n "${branch}" ] || continue
             if git merge-base --is-ancestor "origin/${branch}" "${integration_branch}"; then
               echo "${branch} already included in ${integration_branch}; skipping."
               continue
@@ -129,7 +133,7 @@ jobs:
             # composes both branches against their common merge base, so every feature is
             # kept intact.
             git merge --no-edit "origin/${branch}"
-          done
+          done <<< "${FIX_BRANCHES}"
 
           git push origin "${integration_branch}"
 
@@ -194,7 +198,7 @@ jobs:
           set -euo pipefail
 
           release_title="Patched Pyfa build"
-          release_notes="pyfa upstream master, plus this fork's pending fixes: https://github.com/pyfa-org/Pyfa/pull/2742 (fix-projected-on-tab-switch), focus-graph, and fix/damage-stats-target-projections (damage stats apply target weapon disruptors to the attacker). The Omega icons feature (https://github.com/pyfa-org/Pyfa/pull/2776) is now merged upstream and is inherited from pyfa-org master. Built from branch ${INTEGRATION_BRANCH} (run ${RUN_ID})."
+          release_notes="pyfa upstream master, plus this fork's pending fixes: https://github.com/pyfa-org/Pyfa/pull/2742 (fix-projected-on-tab-switch), focus-graph (https://github.com/pyfa-org/Pyfa/pull/2741), fix/damage-stats-target-projections (https://github.com/pyfa-org/Pyfa/pull/2827), and feature/fit-stats-comparison (https://github.com/pyfa-org/Pyfa/pull/2833, Fit Stats Comparison window). The Omega icons feature (https://github.com/pyfa-org/Pyfa/pull/2776) is now merged upstream and is inherited from pyfa-org master. Built from branch ${INTEGRATION_BRANCH} (run ${RUN_ID})."
 
           if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release create "${RELEASE_TAG}" \
