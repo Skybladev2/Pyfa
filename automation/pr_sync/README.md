@@ -48,3 +48,19 @@ personal access token with `contents: write` to the checkout step instead.
 `langgraph.json` exposes the graph as `pr_sync` for `langgraph dev` or deployment.
 A hosted deployment still needs access to the repository and a push credential;
 runs on the GitHub Actions schedule above are the supported path here.
+
+## Catch-up trigger for short online windows
+
+The GitHub schedule can be delayed while the machine that owns the fork is offline.
+`trigger_if_stale.py` and the units in `systemd/` dispatch the workflow when the host
+comes online, but only if the last run is 24 hours old or older.
+
+```bash
+cp automation/pr_sync/systemd/pyfa-pr-sync.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now pyfa-pr-sync.timer
+```
+
+The timer checks 90 seconds after boot and every 15 minutes while the user manager is
+running. `Persistent=true` also runs a missed check at the next boot. The script reads
+a token from `GH_TOKEN`, `GITHUB_TOKEN`, or the git credential helper.
