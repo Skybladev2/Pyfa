@@ -10,6 +10,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 FORK = "Skybladev2/Pyfa"
@@ -19,14 +20,22 @@ UPSTREAM_URL = f"https://github.com/{UPSTREAM}.git"
 
 
 def git(repo: Path, *args: str, token: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
-    command = ["git", "-C", str(repo), "-c", "safe.directory=*"]
-    if token:
-        command += ["-c", f"http.extraheader=Authorization: Bearer {token}"]
+    command = [
+        "git", "-C", str(repo),
+        "-c", "safe.directory=*",
+        "-c", "user.name=Pyfa PR Sync",
+        "-c", "user.email=pyfa-pr-sync@users.noreply.github.com",
+        "-c", "http.version=HTTP/1.1",
+    ]
     command += list(args)
     result = subprocess.run(command, capture_output=True, text=True)
     if check and result.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {(result.stderr or result.stdout).strip()}")
     return result
+
+
+def auth_url(token: str) -> str:
+    return f"https://x-access-token:{token}@github.com/{FORK}.git"
 
 
 def rev(repo: Path, ref: str) -> str:
@@ -37,7 +46,8 @@ def _get_json(url: str, token: str) -> object:
     # curl copes with the proxy setup here; urllib sometimes ends the body short.
     result = subprocess.run(
         (
-            "curl", "--silent", "--show-error",
+            "curl", "--silent", "--show-error", "--http1.1",
+            "--retry", "3", "--retry-all-errors", "--max-time", "120",
             "--header", f"Authorization: Bearer {token}",
             "--header", "Accept: application/vnd.github+json",
             url,
@@ -75,7 +85,7 @@ def sync_branch(repo: Path, branch: str, token: str, dry_run: bool) -> dict:
     git(repo, "fetch", "--no-tags", UPSTREAM_URL, f"refs/heads/master:refs/remotes/upstream/master")
     git(
         repo,
-        "fetch", "--no-tags", FORK_URL,
+        "fetch", "--no-tags", auth_url(token),
         f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
     )
     behind = int(git(repo, "rev-list", "--count", f"origin/{branch}..upstream/master").stdout.strip())
@@ -83,7 +93,9 @@ def sync_branch(repo: Path, branch: str, token: str, dry_run: bool) -> dict:
         return {"branch": branch, "behind": 0, "merged": False, "pushed": False,
                 "message": f"{branch} already contains upstream/master; nothing to do"}
 
-    git(repo, "checkout", "-B", branch, f"refs/remotes/origin/{branch}")
+    git(repo, "checkout", "-f", "-B", branch, f"refs/remotes/origin/{branch}")
+    git(repo, "reset", "--hard", "HEAD")
+    git(repo, "clean", "-fdq")
     git(
         repo, "merge", "--no-ff", "--no-edit", "upstream/master",
         "-m", f"Merge upstream/master into {branch}",
@@ -95,7 +107,21 @@ def sync_branch(repo: Path, branch: str, token: str, dry_run: bool) -> dict:
         return {"branch": branch, "behind": behind, "merged": True, "pushed": False,
                 "message": f"dry run: merged upstream/master into {branch} (head {rev(repo, 'HEAD')[:9]})"}
 
-    git(repo, "push", FORK_URL, f"HEAD:refs/heads/{branch}")
+    last_error: Exception | None = None
+    for _ in range(3):
+        try:
+            git(repo, "push", auth_url(token), f"HEAD:refs/heads/{branch}")
+            last_error = None
+            break
+        except Exception as exc:
+            last_error = exc
+            time.sleep(3)
+            git(repo, "fetch", "--no-tags", auth_url(token),
+                f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+            if git(repo, "merge-base", "--is-ancestor", f"origin/{branch}", "HEAD", check=False).returncode != 0:
+                git(repo, "merge", "--no-edit", f"origin/{branch}")
+    if last_error is not None:
+        raise last_error
     return {"branch": branch, "behind": behind, "merged": True, "pushed": True,
             "message": f"merged upstream/master into {branch} and pushed (head {rev(repo, 'HEAD')[:9]})"}
 
@@ -114,9 +140,12 @@ def main(argv: list[str] | None = None) -> int:
     if not token:
         raise SystemExit("empty GitHub token file")
 
-    dirty = git(repo, "status", "--porcelain").stdout.strip()
-    if dirty:
-        raise SystemExit("worktree has uncommitted changes; refusing to update branches")
+    # The worktree is dedicated to this automation, so stale files from an
+    # interrupted checkout are safe to discard.
+    if git(repo, "status", "--porcelain").stdout.strip():
+        print("worktree has local changes; resetting the dedicated worktree")
+        git(repo, "reset", "--hard", "HEAD")
+        git(repo, "clean", "-fdq")
 
     branches = args.branch or discover_branches(token)
     if not branches:
@@ -130,7 +159,8 @@ def main(argv: list[str] | None = None) -> int:
             result = sync_branch(repo, branch, token, args.dry_run)
         except Exception as exc:  # keep going so one bad branch does not hide the rest
             failed = True
-            result = {"branch": branch, "error": str(exc), "message": f"{branch}: ERROR {exc}"}
+            detail = str(exc).replace(token, "***")
+            result = {"branch": branch, "error": detail, "message": f"{branch}: ERROR {detail}"}
         results.append(result)
         if not args.json:
             print(result["message"])
